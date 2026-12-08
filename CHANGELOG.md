@@ -6,6 +6,19 @@ All notable changes to Open Ontologies are documented here.
 
 ### Fixed
 
+- **SHACL-SPARQL pre-binding is visible inside nested groups.**
+  `PreparedQuery::substitute_variable` only placed `$this` in the outer
+  solution, and a single `VALUES` at the outer group did not reach a nested
+  group's `FILTER bound($this)`. The `sh:sparql` path now adds a `VALUES`
+  clause to every group that mentions the pre-bound variable, for `$this` and
+  for `$shapesGraph`/`$currentShape`; `$shapesGraph` names a temporary graph
+  that carries the shapes triples next to the scoped data graph.
+  `pre-binding-003`, `pre-binding-004`, `pre-binding-005` and
+  `shapesGraph-001` now PASS: the W3C suite moves from 80 PASS / 5 FAIL to
+  84 PASS / 1 FAIL. The remaining failure is `unsupported-sparql-002`, a
+  forbidden `VALUES` that the engine evaluates instead of refusing (the
+  unsupported-SPARQL group).
+
 - **SHACL-SPARQL custom constraint components are evaluated.** A component is
   any `rdfs:subClassOf* sh:ConstraintComponent`; its `sh:parameter` paths name
   the variables (`ex:lang` becomes `$lang`), and `sh:optional true` makes a

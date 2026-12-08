@@ -463,6 +463,12 @@ impl GraphStore {
         })
     }
 
+    /// The underlying store, for validators that need to copy the in-scope
+    /// quads into a temporary dataset (SHACL `$shapesGraph`).
+    pub(crate) fn store(&self) -> &Store {
+        &self.store
+    }
+
     pub fn triple_count(&self) -> usize {
         let snapshot = self.store.snapshot();
         let graph = NamedNode::new_unchecked(tms::LEDGER_GRAPH);

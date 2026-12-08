@@ -4,7 +4,7 @@
 use crate::graph::{GraphStore, ReadScope};
 use crate::temporal::{ScopeManifest, ScopeRequest};
 use oxigraph::io::{RdfFormat, RdfParser};
-use oxigraph::model::{Literal, NamedNode, Term, Variable};
+use oxigraph::model::{GraphName, Literal, NamedNode, Quad, Term, Variable};
 use oxigraph::sparql::{QueryResults, SparqlEvaluator};
 use oxigraph::store::Store;
 use spargebra::SparqlParser;
@@ -16,6 +16,9 @@ use spargebra::Query;
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::Arc;
+
+/// The named graph a `$shapesGraph` query sees while it runs.
+const SHAPES_GRAPH_IRI: &str = "urn:open-ontologies:shapes-graph";
 
 /// SHACL validator that checks data in a `GraphStore` against SHACL shapes.
 ///
@@ -2446,9 +2449,57 @@ impl ShaclValidator {
                     }));
                     continue;
                 }
-                match graph.sparql_select_scoped_prebound(&query, "this", &focus_terms, scope) {
-                    Ok(per_focus) => {
-                        for (focus, rows) in focus_terms.iter().zip(per_focus) {
+                let uses_shapes_graph =
+                    query.contains("$shapesGraph") || query.contains("$currentShape");
+                let blank_focus = focus_terms
+                    .iter()
+                    .any(|term| matches!(term, Term::BlankNode(_)));
+                let mut per_focus: Vec<(Term, Vec<HashMap<String, String>>)> = Vec::new();
+                let mut eval_error: Option<anyhow::Error> = None;
+                if blank_focus {
+                    // A blank node cannot be named in a VALUES clause, so keep
+                    // the substitution path for a blank focus node.
+                    match graph.sparql_select_scoped_prebound(&query, "this", &focus_terms, scope) {
+                        Ok(rows) => {
+                            per_focus = focus_terms.iter().cloned().zip(rows).collect();
+                        }
+                        Err(e) => eval_error = Some(e),
+                    }
+                } else {
+                    for focus in &focus_terms {
+                        let mut bound = inject_values_into_groups(&query, "this", focus);
+                        if uses_shapes_graph {
+                            bound = inject_values_into_groups(
+                                &bound,
+                                "shapesGraph",
+                                &Term::NamedNode(NamedNode::new(SHAPES_GRAPH_IRI)?),
+                            );
+                            bound = inject_values_into_groups(&bound, "currentShape", &shape_node);
+                        }
+                        let eval = if uses_shapes_graph {
+                            sparql_select_with_shapes(graph, scope, &shapes_store, &bound)
+                        } else {
+                            graph_sparql_select(graph, scope, &bound)
+                        };
+                        match eval {
+                            Ok(rows) => per_focus.push((focus.clone(), rows)),
+                            Err(e) => {
+                                eval_error = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(e) = eval_error {
+                    // Most often an undeclared prefix inside the author's
+                    // SELECT. Report it; never let it read as conformance.
+                    skipped.push(serde_json::json!({
+                        "shape": strip_angle_brackets(&shape_iri),
+                        "constraint": "sparql",
+                        "reason": format!("sh:sparql constraint could not be executed: {}", e),
+                    }));
+                } else {
+                    for (focus, rows) in per_focus {
                             let focus_str = focus.to_string();
                             for row in rows {
                                 // 5.3.2 again, in the order the section gives
@@ -2520,16 +2571,6 @@ impl ShaclValidator {
                             }
                         }
                     }
-                    Err(e) => {
-                        // Most often an undeclared prefix inside the author's
-                        // SELECT. Report it; never let it read as conformance.
-                        skipped.push(serde_json::json!({
-                            "shape": strip_angle_brackets(&shape_iri),
-                            "constraint": "sparql",
-                            "reason": format!("sh:sparql constraint could not be executed: {}", e),
-                        }));
-                    }
-                }
             }
         }
 
@@ -3485,6 +3526,76 @@ fn graph_sparql_select(
         }
     }
     Ok(rows)
+}
+
+/// Execute a SELECT that may read `$shapesGraph`: the in-scope data plus the
+/// shapes graph (as a named graph) live in a temporary store, so the query can
+/// see both without writing the shapes into the real graph.
+fn sparql_select_with_shapes(
+    graph: &Arc<GraphStore>,
+    scope: &ReadScope,
+    shapes_store: &Store,
+    query: &str,
+) -> anyhow::Result<Vec<HashMap<String, String>>> {
+    let temp = Store::new()?;
+    for quad in graph.store().iter() {
+        let quad = quad?;
+        if !scope_admits(scope, &quad.graph_name) || is_ledger_graph(&quad.graph_name) {
+            continue;
+        }
+        temp.insert(&quad)?;
+    }
+    let shapes_graph = NamedNode::new(SHAPES_GRAPH_IRI)?;
+    for quad in shapes_store.iter() {
+        let quad = quad?;
+        temp.insert(&Quad::new(
+            quad.subject.clone(),
+            quad.predicate.clone(),
+            quad.object.clone(),
+            GraphName::NamedNode(shapes_graph.clone()),
+        ))?;
+    }
+    let prepared = SparqlEvaluator::new().parse_query(query)?;
+    let QueryResults::Solutions(solutions) = prepared.on_store(&temp).execute()? else {
+        anyhow::bail!("shapes-graph evaluation needs a SELECT query");
+    };
+    let vars: Vec<String> = solutions
+        .variables()
+        .iter()
+        .map(|v| v.as_str().to_string())
+        .collect();
+    let mut rows = Vec::new();
+    for solution in solutions {
+        let solution = solution?;
+        let mut row = HashMap::new();
+        for v in &vars {
+            if let Some(t) = solution.get(v.as_str()) {
+                row.insert(v.clone(), t.to_string());
+            }
+        }
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+fn scope_admits(scope: &ReadScope, graph_name: &GraphName) -> bool {
+    match scope {
+        ReadScope::AllGraphs => true,
+        ReadScope::Graphs { default_graph, named } => match graph_name {
+            GraphName::DefaultGraph => *default_graph,
+            GraphName::NamedNode(n) => named.iter().any(|g| g == n.as_str()),
+            GraphName::BlankNode(_) => false,
+        },
+    }
+}
+
+fn is_ledger_graph(graph_name: &GraphName) -> bool {
+    matches!(
+        graph_name,
+        GraphName::NamedNode(n)
+            if n.as_str() == crate::truth_maintenance::LEDGER_GRAPH
+                || n.as_str() == "https://open-ontologies.org/provenance#ledger"
+    )
 }
 
 /// Check whether `iri` is declared as `owl:Class` or `rdfs:Class` anywhere in
@@ -4822,6 +4933,144 @@ fn bind_custom_query(query: &str, bindings: &[(String, Term)]) -> String {
     bound.push_str(&values);
     bound.push_str(&query[open + 1..]);
     bound
+}
+
+
+/// Insert `VALUES ?variable { term }` at the start of every group that
+/// mentions the variable.
+///
+/// A single outer `VALUES` (and `PreparedQuery::substitute_variable`) is not
+/// visible inside a nested group whose `FILTER` is evaluated on its own. SHACL
+/// pre-binding requires the variable to be bound there too, which is what the
+/// `pre-binding-003` and `pre-binding-005` cases check. The scanner skips
+/// strings and IRIs, and does not inject into a subquery's outer group.
+fn inject_values_into_groups(query: &str, variable: &str, term: &Term) -> String {
+    let values = format!("VALUES ?{variable} {{ {term} }} ");
+    inject_group(query, variable, &values)
+}
+
+fn inject_group(fragment: &str, variable: &str, values: &str) -> String {
+    let mut out = String::with_capacity(fragment.len() + values.len() * 4);
+    let mut i = 0;
+    while i < fragment.len() {
+        let rest = &fragment[i..];
+        let Some(ch) = rest.chars().next() else { break };
+        match ch {
+            '{' => {
+                let Some(end) = matching_brace(fragment, i) else {
+                    out.push('{');
+                    i += 1;
+                    continue;
+                };
+                let body = &fragment[i + 1..end];
+                let inner = inject_group(body, variable, values);
+                let trimmed = body.trim_start();
+                let is_subquery = ["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]
+                    .iter()
+                    .any(|kw| {
+                        trimmed.len() >= kw.len()
+                            && trimmed[..kw.len()].eq_ignore_ascii_case(kw)
+                            && trimmed[kw.len()..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| c.is_whitespace() || c == '{')
+                    });
+                let already = trimmed.starts_with(&format!("VALUES ?{variable}"))
+                    || trimmed.starts_with(&format!("VALUES ${variable}"));
+                out.push('{');
+                if mentions_variable(body, variable) && !is_subquery && !already {
+                    out.push_str(values);
+                }
+                out.push_str(&inner);
+                out.push('}');
+                i = end + 1;
+            }
+            '"' | '\'' => {
+                let start = i;
+                i += ch.len_utf8();
+                while i < fragment.len() {
+                    let c = fragment[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                    if c == '\\' {
+                        if let Some(c2) = fragment[i..].chars().next() {
+                            i += c2.len_utf8();
+                        }
+                    } else if c == ch {
+                        break;
+                    }
+                }
+                out.push_str(&fragment[start..i]);
+            }
+            '<' => {
+                let start = i;
+                i += 1;
+                while i < fragment.len() {
+                    let c = fragment[i..].chars().next().unwrap();
+                    i += c.len_utf8();
+                    if c == '>' {
+                        break;
+                    }
+                }
+                out.push_str(&fragment[start..i]);
+            }
+            _ => {
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+fn matching_brace(fragment: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < fragment.len() {
+        let c = fragment[i..].chars().next()?;
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            '"' | '\'' => {
+                let quote = c;
+                i += 1;
+                while i < fragment.len() {
+                    let c2 = fragment[i..].chars().next()?;
+                    i += c2.len_utf8();
+                    if c2 == '\\' {
+                        if let Some(c3) = fragment[i..].chars().next() {
+                            i += c3.len_utf8();
+                        }
+                    } else if c2 == quote {
+                        break;
+                    }
+                }
+                continue;
+            }
+            '<' => {
+                i += 1;
+                while i < fragment.len() {
+                    let c2 = fragment[i..].chars().next()?;
+                    i += c2.len_utf8();
+                    if c2 == '>' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            _ => {}
+        }
+        i += c.len_utf8();
+    }
+    None
+}
+
+fn mentions_variable(fragment: &str, variable: &str) -> bool {
+    fragment.contains(&format!("${variable}")) || fragment.contains(&format!("?{variable}"))
 }
 
 /// Evaluate the custom constraint components that apply to one shape.
