@@ -2381,19 +2381,30 @@ impl ShaclValidator {
                     .unwrap_or_else(|| "Violation".to_string());
 
                 // SHACL-SPARQL 5.3.1: `$this` is pre-bound to the focus node,
-                // one evaluation per node. Pre-binding is SPARQL substitution,
-                // so the term is in scope inside FILTER (NOT) EXISTS and inside
-                // subqueries, which is what makes a constraint written as
-                // `FILTER NOT EXISTS { $this ... }` mean "this node lacks" and
-                // not "every node lacks".
+                // one evaluation per node, inside every group that a
+                // `FILTER (NOT) EXISTS` reaches. An IRI focus node is
+                // pre-bound with `VALUES ?this { <focus> }` at the start of
+                // each group, which reaches nested groups and `BIND`;
+                // `prebinding_violation` below refuses the constructs that a
+                // VALUES join cannot reach (a sub-SELECT that uses `$this`,
+                // MINUS, SERVICE, `VALUES` over `$this`, `AS ?this`) rather
+                // than evaluating them with a different meaning — that refusal
+                // is what keeps a subquery from turning "this node lacks" into
+                // "every node lacks" (#132).
                 //
-                // The previous evaluation wrapped the author's SELECT as a
-                // subquery under a VALUES clause. A subquery is evaluated
-                // bottom-up with no outer variable in scope, so `$this` was
-                // unbound inside it, the filter asked whether ANY node matched
-                // the pattern, and the single empty solution either survived
-                // (joining with every focus node) or died (reporting none).
-                // One clean record therefore hid every dirty one (#132).
+                // A blank focus node cannot be written into a VALUES clause, so
+                // it is substituted into the query instead
+                // (`PreparedQuery::substitute_variable`). Both mechanisms run
+                // on the same store and under the same query dataset, so a
+                // constraint does not change meaning because its focus happens
+                // to be blank.
+                //
+                // `$shapesGraph` and `$currentShape` are pre-bound in the same
+                // groups, and the shapes triples are loaded into one named
+                // graph of a temporary store beside the in-scope data, so a
+                // `GRAPH $shapesGraph` block sees them. The temporary store is
+                // built once per constraint and given the scope's dataset when
+                // the query runs (see `GraphStore::sparql_select_scoped_on`).
                 //
                 // `$this` and `?this` name the same variable in SPARQL, so the
                 // author's text runs as written, behind the prefixes the
@@ -2449,25 +2460,45 @@ impl ShaclValidator {
                     }));
                     continue;
                 }
-                let uses_shapes_graph =
-                    query.contains("$shapesGraph") || query.contains("$currentShape");
-                let blank_focus = focus_terms
-                    .iter()
-                    .any(|term| matches!(term, Term::BlankNode(_)));
+                let uses_shapes_graph = mentions_variable(&query, "shapesGraph")
+                    || mentions_variable(&query, "currentShape");
                 let mut per_focus: Vec<(Term, Vec<HashMap<String, String>>)> = Vec::new();
                 let mut eval_error: Option<anyhow::Error> = None;
-                if blank_focus {
-                    // A blank node cannot be named in a VALUES clause, so keep
-                    // the substitution path for a blank focus node.
-                    match graph.sparql_select_scoped_prebound(&query, "this", &focus_terms, scope) {
-                        Ok(rows) => {
-                            per_focus = focus_terms.iter().cloned().zip(rows).collect();
+                // A constraint that reads the shapes graph runs over one
+                // temporary store for the whole constraint. It used to be
+                // rebuilt per focus node, and a shape whose focus set
+                // contained a blank node then sent EVERY focus down the
+                // substitution path, where the shapes graph was never built at
+                // all (review of PR #4, O4). The decision belongs to each
+                // focus: a blank node cannot be written into VALUES, so only
+                // it substitutes, and both paths keep the shapes graph.
+                let shapes_temp = if uses_shapes_graph {
+                    match shapes_dataset(graph, scope, &shapes_store) {
+                        Ok(temp) => Some(temp),
+                        Err(e) => {
+                            eval_error = Some(e);
+                            None
                         }
-                        Err(e) => eval_error = Some(e),
                     }
                 } else {
+                    None
+                };
+                if eval_error.is_none() {
                     for focus in &focus_terms {
-                        let mut bound = inject_values_into_groups(&query, "this", focus);
+                        let mut substitutions: Vec<(String, Term)> = Vec::new();
+                        let mut bound = query.clone();
+                        if matches!(focus, Term::BlankNode(_)) {
+                            // VALUES cannot name a blank node, so only
+                            // substitution carries one into the query. Skip it
+                            // when the query never mentions the variable:
+                            // `substitute_variable` refuses a variable that no
+                            // pattern collects.
+                            if mentions_variable(&bound, "this") {
+                                substitutions.push(("this".to_string(), focus.clone()));
+                            }
+                        } else {
+                            bound = inject_values_into_groups(&bound, "this", focus);
+                        }
                         if uses_shapes_graph {
                             bound = inject_values_into_groups(
                                 &bound,
@@ -2476,10 +2507,22 @@ impl ShaclValidator {
                             );
                             bound = inject_values_into_groups(&bound, "currentShape", &shape_node);
                         }
-                        let eval = if uses_shapes_graph {
-                            sparql_select_with_shapes(graph, scope, &shapes_store, &bound)
-                        } else {
+                        let eval = if let Some(temp) = &shapes_temp {
+                            if substitutions.is_empty() {
+                                sparql_select_with_shapes(graph, scope, temp, &bound)
+                            } else {
+                                graph.sparql_select_scoped_on_bound(
+                                    temp,
+                                    &bound,
+                                    &substitutions,
+                                    scope,
+                                    &[SHAPES_GRAPH_IRI],
+                                )
+                            }
+                        } else if substitutions.is_empty() {
                             graph_sparql_select(graph, scope, &bound)
+                        } else {
+                            graph.sparql_select_scoped_bound(&bound, &substitutions, scope)
                         };
                         match eval {
                             Ok(rows) => per_focus.push((focus.clone(), rows)),
@@ -2501,7 +2544,16 @@ impl ShaclValidator {
                 } else {
                     for (focus, rows) in per_focus {
                             let focus_str = focus.to_string();
-                            for row in rows {
+                            for mut row in rows {
+                                // 5.3.2: `$this` is pre-bound, so a
+                                // `{$this}` placeholder in `sh:message` must
+                                // expand whether or not the author's WHERE
+                                // clause names the variable. The substitution
+                                // path always filled this in; a VALUES join
+                                // binds it only where the pattern mentions it,
+                                // and a message that read `{$this}` used to
+                                // stay literal whenever it did not.
+                                row.insert("this".to_string(), focus_str.clone());
                                 // 5.3.2 again, in the order the section gives
                                 // for itself ("the first bound value will be
                                 // used"). `sh:resultMessage` is the binding for
@@ -3510,7 +3562,12 @@ fn graph_sparql_select(
     query: &str,
 ) -> anyhow::Result<Vec<HashMap<String, String>>> {
     let json_str = graph.sparql_select_scoped(query, scope)?;
-    let parsed: serde_json::Value = serde_json::from_str(&json_str)?;
+    json_select_rows(&json_str)
+}
+
+/// The rows of a SELECT's JSON result, as string terms.
+fn json_select_rows(json_str: &str) -> anyhow::Result<Vec<HashMap<String, String>>> {
+    let parsed: serde_json::Value = serde_json::from_str(json_str)?;
     let mut rows = Vec::new();
     if let Some(results) = parsed["results"].as_array() {
         for result in results {
@@ -3528,21 +3585,23 @@ fn graph_sparql_select(
     Ok(rows)
 }
 
-/// Execute a SELECT that may read `$shapesGraph`: the in-scope data plus the
-/// shapes graph (as a named graph) live in a temporary store, so the query can
-/// see both without writing the shapes into the real graph.
-fn sparql_select_with_shapes(
+/// Build the temporary store a constraint that reads `$shapesGraph` runs on:
+/// every quad the scope admits, plus the shapes graph as one named graph.
+///
+/// Built ONCE per constraint, not once per focus node. The dataset the scope
+/// describes is not stored with the quads; it is applied when the query runs,
+/// through [`GraphStore::sparql_select_scoped_on`]. The previous version copied
+/// the quads and then evaluated with no query dataset at all, so an unguarded
+/// pattern read only the copy's default graph and data held in a named graph
+/// (a TriG or N-Quads source) became invisible: the constraint answered
+/// `conforms: true` over data it had not read (review of PR #4, O2).
+fn shapes_dataset(
     graph: &Arc<GraphStore>,
     scope: &ReadScope,
     shapes_store: &Store,
-    query: &str,
-) -> anyhow::Result<Vec<HashMap<String, String>>> {
+) -> anyhow::Result<Store> {
     let temp = Store::new()?;
-    for quad in graph.store().iter() {
-        let quad = quad?;
-        if !scope_admits(scope, &quad.graph_name) || is_ledger_graph(&quad.graph_name) {
-            continue;
-        }
+    for quad in graph.scoped_quads(scope)? {
         temp.insert(&quad)?;
     }
     let shapes_graph = NamedNode::new(SHAPES_GRAPH_IRI)?;
@@ -3555,47 +3614,23 @@ fn sparql_select_with_shapes(
             GraphName::NamedNode(shapes_graph.clone()),
         ))?;
     }
-    let prepared = SparqlEvaluator::new().parse_query(query)?;
-    let QueryResults::Solutions(solutions) = prepared.on_store(&temp).execute()? else {
-        anyhow::bail!("shapes-graph evaluation needs a SELECT query");
-    };
-    let vars: Vec<String> = solutions
-        .variables()
-        .iter()
-        .map(|v| v.as_str().to_string())
-        .collect();
-    let mut rows = Vec::new();
-    for solution in solutions {
-        let solution = solution?;
-        let mut row = HashMap::new();
-        for v in &vars {
-            if let Some(t) = solution.get(v.as_str()) {
-                row.insert(v.clone(), t.to_string());
-            }
-        }
-        rows.push(row);
-    }
-    Ok(rows)
+    Ok(temp)
 }
 
-fn scope_admits(scope: &ReadScope, graph_name: &GraphName) -> bool {
-    match scope {
-        ReadScope::AllGraphs => true,
-        ReadScope::Graphs { default_graph, named } => match graph_name {
-            GraphName::DefaultGraph => *default_graph,
-            GraphName::NamedNode(n) => named.iter().any(|g| g == n.as_str()),
-            GraphName::BlankNode(_) => false,
-        },
-    }
-}
-
-fn is_ledger_graph(graph_name: &GraphName) -> bool {
-    matches!(
-        graph_name,
-        GraphName::NamedNode(n)
-            if n.as_str() == crate::truth_maintenance::LEDGER_GRAPH
-                || n.as_str() == "https://open-ontologies.org/provenance#ledger"
-    )
+/// Run a SELECT that may read `$shapesGraph` over the temporary store, with
+/// the scope's dataset plus the shapes graph as an available named graph.
+///
+/// The shapes graph is added to the AVAILABLE named graphs only, never to the
+/// default graph: `GRAPH $shapesGraph` must resolve, and the shapes triples
+/// must not leak into an unguarded data pattern.
+fn sparql_select_with_shapes(
+    graph: &Arc<GraphStore>,
+    scope: &ReadScope,
+    temp: &Store,
+    query: &str,
+) -> anyhow::Result<Vec<HashMap<String, String>>> {
+    let json_str = graph.sparql_select_scoped_on(temp, query, scope, &[SHAPES_GRAPH_IRI])?;
+    json_select_rows(&json_str)
 }
 
 /// Check whether `iri` is declared as `owl:Class` or `rdfs:Class` anywhere in
@@ -4939,85 +4974,146 @@ fn bind_custom_query(query: &str, bindings: &[(String, Term)]) -> String {
 /// Insert `VALUES ?variable { term }` at the start of every group that
 /// mentions the variable.
 ///
-/// A single outer `VALUES` (and `PreparedQuery::substitute_variable`) is not
-/// visible inside a nested group whose `FILTER` is evaluated on its own. SHACL
-/// pre-binding requires the variable to be bound there too, which is what the
-/// `pre-binding-003` and `pre-binding-005` cases check. The scanner skips
-/// strings and IRIs, and does not inject into a subquery's outer group.
+/// A single outer `VALUES` is not visible inside a nested group whose `FILTER`
+/// is evaluated on its own. SHACL pre-binding requires the variable to be bound
+/// there too, which is what the `pre-binding-003` and `pre-binding-005` cases
+/// check. The scanner skips comments, strings and IRI references, and does not
+/// inject into a subquery's outer group.
 fn inject_values_into_groups(query: &str, variable: &str, term: &Term) -> String {
     let values = format!("VALUES ?{variable} {{ {term} }} ");
     inject_group(query, variable, &values)
+}
+
+/// End byte index of a comment, string literal or IRI reference beginning at
+/// `i`, or `None` when the character at `i` begins ordinary query text.
+///
+/// This is the one place that knows where a `{`, `}` or `<` is DATA rather than
+/// syntax. The group scanner, the brace matcher and the variable detector all
+/// read it, and each used to carry its own copy; the copies disagreed with the
+/// grammar and with one another. All of them took every `<` for the start of an
+/// IRI reference and scanned to the next `>`, so the comparison in
+/// `FILTER (?o < 5)` — which has no `>` after it — swallowed the rest of the
+/// group and `VALUES ?this` was never injected (review of PR #4, P1).
+///
+/// SPARQL's IRIREF grammar forbids whitespace, quotes and braces inside the
+/// angle brackets, so a `<` followed by one of those, or by `=`, is an
+/// operator; so is a `<` whose `>` does not arrive before the next such
+/// character.
+fn data_token_end(fragment: &str, i: usize) -> Option<usize> {
+    match fragment[i..].chars().next()? {
+        '#' => Some(
+            fragment[i..]
+                .find('\n')
+                .map(|n| i + n + 1)
+                .unwrap_or(fragment.len()),
+        ),
+        '\'' | '"' => Some(string_end(fragment, i)),
+        '<' => iri_ref_end(fragment, i),
+        _ => None,
+    }
+}
+
+/// End byte index of the string literal starting at `i`.
+///
+/// Handles SPARQL's four quote forms; a long literal (three quotes) may contain
+/// the quote character on its own. An unterminated literal ends at the end of
+/// the fragment: the query will fail to parse anyway, and this scanner must
+/// terminate.
+fn string_end(fragment: &str, i: usize) -> usize {
+    let quote = fragment[i..]
+        .chars()
+        .next()
+        .expect("caller checked the quote");
+    let q = quote.len_utf8();
+    let after = &fragment[i + q..];
+    let long = after.starts_with(quote) && after[q..].starts_with(quote);
+    let mut j = if long { i + 3 * q } else { i + q };
+    while j < fragment.len() {
+        let c = fragment[j..].chars().next().expect("j is a char boundary");
+        if c == '\\' {
+            j += c.len_utf8();
+            if let Some(c2) = fragment[j..].chars().next() {
+                j += c2.len_utf8();
+            }
+        } else if long {
+            let rest = &fragment[j..];
+            if rest.starts_with(quote) {
+                let tail = &rest[q..];
+                if tail.starts_with(quote) && tail[q..].starts_with(quote) {
+                    return j + 3 * q;
+                }
+            }
+            j += c.len_utf8();
+        } else if c == quote {
+            return j + q;
+        } else {
+            j += c.len_utf8();
+        }
+    }
+    fragment.len()
+}
+
+/// End byte index of the IRI reference starting at `i`, when `<` really does
+/// begin one. See [`data_token_end`] for the grammar this implements.
+fn iri_ref_end(fragment: &str, i: usize) -> Option<usize> {
+    let mut j = i + '<'.len_utf8();
+    let first = fragment[j..].chars().next()?;
+    if first.is_whitespace() || first == '=' {
+        return None;
+    }
+    while j < fragment.len() {
+        let c = fragment[j..].chars().next()?;
+        match c {
+            '>' => return Some(j + 1),
+            c if c.is_whitespace() || matches!(c, '{' | '}' | '\'' | '"') => return None,
+            _ => j += c.len_utf8(),
+        }
+    }
+    None
 }
 
 fn inject_group(fragment: &str, variable: &str, values: &str) -> String {
     let mut out = String::with_capacity(fragment.len() + values.len() * 4);
     let mut i = 0;
     while i < fragment.len() {
-        let rest = &fragment[i..];
-        let Some(ch) = rest.chars().next() else { break };
-        match ch {
-            '{' => {
-                let Some(end) = matching_brace(fragment, i) else {
-                    out.push('{');
-                    i += 1;
-                    continue;
-                };
-                let body = &fragment[i + 1..end];
-                let inner = inject_group(body, variable, values);
-                let trimmed = body.trim_start();
-                let is_subquery = ["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]
-                    .iter()
-                    .any(|kw| {
-                        trimmed.len() >= kw.len()
-                            && trimmed[..kw.len()].eq_ignore_ascii_case(kw)
-                            && trimmed[kw.len()..]
-                                .chars()
-                                .next()
-                                .is_none_or(|c| c.is_whitespace() || c == '{')
-                    });
-                let already = trimmed.starts_with(&format!("VALUES ?{variable}"))
-                    || trimmed.starts_with(&format!("VALUES ${variable}"));
-                out.push('{');
-                if mentions_variable(body, variable) && !is_subquery && !already {
-                    out.push_str(values);
-                }
-                out.push_str(&inner);
-                out.push('}');
-                i = end + 1;
-            }
-            '"' | '\'' => {
-                let start = i;
-                i += ch.len_utf8();
-                while i < fragment.len() {
-                    let c = fragment[i..].chars().next().unwrap();
-                    i += c.len_utf8();
-                    if c == '\\' {
-                        if let Some(c2) = fragment[i..].chars().next() {
-                            i += c2.len_utf8();
-                        }
-                    } else if c == ch {
-                        break;
-                    }
-                }
-                out.push_str(&fragment[start..i]);
-            }
-            '<' => {
-                let start = i;
-                i += 1;
-                while i < fragment.len() {
-                    let c = fragment[i..].chars().next().unwrap();
-                    i += c.len_utf8();
-                    if c == '>' {
-                        break;
-                    }
-                }
-                out.push_str(&fragment[start..i]);
-            }
-            _ => {
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+        if let Some(end) = data_token_end(fragment, i) {
+            out.push_str(&fragment[i..end]);
+            i = end;
+            continue;
         }
+        let ch = fragment[i..].chars().next().expect("i is a char boundary");
+        if ch != '{' {
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let Some(end) = matching_brace(fragment, i) else {
+            out.push('{');
+            i += ch.len_utf8();
+            continue;
+        };
+        let body = &fragment[i + 1..end];
+        let inner = inject_group(body, variable, values);
+        let trimmed = body.trim_start();
+        let is_subquery = ["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]
+            .iter()
+            .any(|kw| {
+                trimmed.len() >= kw.len()
+                    && trimmed[..kw.len()].eq_ignore_ascii_case(kw)
+                    && trimmed[kw.len()..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c.is_whitespace() || c == '{')
+            });
+        let already = trimmed.starts_with(&format!("VALUES ?{variable}"))
+            || trimmed.starts_with(&format!("VALUES ${variable}"));
+        out.push('{');
+        if mentions_variable(body, variable) && !is_subquery && !already {
+            out.push_str(values);
+        }
+        out.push_str(&inner);
+        out.push('}');
+        i = end + 1;
     }
     out
 }
@@ -5026,6 +5122,10 @@ fn matching_brace(fragment: &str, open: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = open;
     while i < fragment.len() {
+        if let Some(end) = data_token_end(fragment, i) {
+            i = end;
+            continue;
+        }
         let c = fragment[i..].chars().next()?;
         match c {
             '{' => depth += 1,
@@ -5035,33 +5135,6 @@ fn matching_brace(fragment: &str, open: usize) -> Option<usize> {
                     return Some(i);
                 }
             }
-            '"' | '\'' => {
-                let quote = c;
-                i += 1;
-                while i < fragment.len() {
-                    let c2 = fragment[i..].chars().next()?;
-                    i += c2.len_utf8();
-                    if c2 == '\\' {
-                        if let Some(c3) = fragment[i..].chars().next() {
-                            i += c3.len_utf8();
-                        }
-                    } else if c2 == quote {
-                        break;
-                    }
-                }
-                continue;
-            }
-            '<' => {
-                i += 1;
-                while i < fragment.len() {
-                    let c2 = fragment[i..].chars().next()?;
-                    i += c2.len_utf8();
-                    if c2 == '>' {
-                        break;
-                    }
-                }
-                continue;
-            }
             _ => {}
         }
         i += c.len_utf8();
@@ -5069,8 +5142,45 @@ fn matching_brace(fragment: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// Does `fragment` mention the SPARQL variable `variable`, in either spelling?
+///
+/// `$this` and `?this` are one variable (SPARQL 18.3), so pre-binding must
+/// treat them alike. The old detector was `contains("$name")`, which read the
+/// `?name` spelling as "not mentioned" — `GRAPH ?shapesGraph` then ran unbound,
+/// returned no rows, and the constraint read clean — and also matched a name
+/// inside strings, IRIs and comments. A variable name ends at a character that
+/// cannot be part of one, so `?thisFoo` does not mention `this`.
 fn mentions_variable(fragment: &str, variable: &str) -> bool {
-    fragment.contains(&format!("${variable}")) || fragment.contains(&format!("?{variable}"))
+    let mut i = 0;
+    while i < fragment.len() {
+        if let Some(end) = data_token_end(fragment, i) {
+            i = end;
+            continue;
+        }
+        let c = fragment[i..].chars().next().expect("i is a char boundary");
+        if c != '$' && c != '?' {
+            i += c.len_utf8();
+            continue;
+        }
+        let start = i + c.len_utf8();
+        let mut end = start;
+        while end < fragment.len() {
+            let next = fragment[end..]
+                .chars()
+                .next()
+                .expect("end is a char boundary");
+            if next.is_alphanumeric() || next == '_' {
+                end += next.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if &fragment[start..end] == variable {
+            return true;
+        }
+        i = end.max(start);
+    }
+    false
 }
 
 /// Evaluate the custom constraint components that apply to one shape.
